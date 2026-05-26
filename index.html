@@ -1,0 +1,882 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Retirement Planner</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/prop-types@15.8.1/prop-types.min.js"></script>
+<script crossorigin src="https://unpkg.com/recharts@2.12.7/umd/Recharts.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+  body { margin: 0; }
+  #root { min-height: 100vh; }
+  .loading { display: flex; align-items: center; justify-content: center; min-height: 100vh; font-family: system-ui, sans-serif; color: #8a8578; }
+</style>
+</head>
+<body>
+<div id="root"><div class="loading">Loading planner…</div></div>
+<script type="text/babel" data-presets="react">
+// CDN globals
+const { useState, useEffect, useMemo } = React;
+const { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, ReferenceLine, Area, AreaChart } = Recharts;
+
+
+const DEFAULT_STATE = {
+  currentAge: 34,
+  retirementAge: 65,
+  endOfPlanAge: 85,
+  startingCash: 20000,
+  startingPortfolio: 50000,
+  inflationRate: 3.0,
+  portfolioReturn: 7.0,
+  cashYield: 4.0,
+  safeWithdrawalRate: 4.0,
+  retirementAnnualSpending: 200000,
+  buckets: [
+    { startAge: 30, monthlyIncome: 8000,  portfolioAllocationPct: 60, travel: 400,  shopping: 400, housing: 2000, dayToDay: 1000, help: 0,    numKids: 0, tuitionPerKid: 0 },
+    { startAge: 35, monthlyIncome: 12000, portfolioAllocationPct: 60, travel: 500,  shopping: 400, housing: 2500, dayToDay: 1200, help: 800,  numKids: 1, tuitionPerKid: 1000 },
+    { startAge: 40, monthlyIncome: 15000, portfolioAllocationPct: 70, travel: 700,  shopping: 500, housing: 3000, dayToDay: 1500, help: 1200, numKids: 2, tuitionPerKid: 1500 },
+    { startAge: 45, monthlyIncome: 18000, portfolioAllocationPct: 70, travel: 800,  shopping: 500, housing: 3000, dayToDay: 1700, help: 1200, numKids: 2, tuitionPerKid: 2000 },
+    { startAge: 50, monthlyIncome: 20000, portfolioAllocationPct: 70, travel: 1000, shopping: 500, housing: 3000, dayToDay: 1700, help: 800,  numKids: 2, tuitionPerKid: 3500 },
+    { startAge: 55, monthlyIncome: 22000, portfolioAllocationPct: 80, travel: 1200, shopping: 500, housing: 3000, dayToDay: 1500, help: 500,  numKids: 1, tuitionPerKid: 2000 },
+    { startAge: 60, monthlyIncome: 22000, portfolioAllocationPct: 80, travel: 1500, shopping: 500, housing: 3000, dayToDay: 1300, help: 500,  numKids: 0, tuitionPerKid: 0 },
+  ],
+};
+
+const STORAGE_KEY = 'retirement-planner-v4';
+
+const fmt = (n) => {
+  if (!isFinite(n)) return '—';
+  const abs = Math.abs(n);
+  if (abs >= 1_000_000) return `$${(n / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `$${(n / 1_000).toFixed(1)}k`;
+  return `$${Math.round(n).toLocaleString()}`;
+};
+const fmtFull = (n) => isFinite(n) ? `$${Math.round(n).toLocaleString()}` : '—';
+
+function getBucketForAge(buckets, age) {
+  let chosen = buckets[0];
+  for (const b of buckets) {
+    if (age >= b.startAge) chosen = b;
+  }
+  return chosen;
+}
+
+function monthlyExpensesForBucket(b) {
+  return (b.travel || 0) + (b.shopping || 0) + (b.housing || 0) + (b.dayToDay || 0) + (b.help || 0) + (b.numKids || 0) * (b.tuitionPerKid || 0);
+}
+
+function monthlyExpensesForAge(buckets, age) {
+  return monthlyExpensesForBucket(getBucketForAge(buckets, age));
+}
+
+// Returns full bucket list: user-defined working buckets + auto-generated retirement buckets.
+// Retirement buckets share the spending evenly across the categories so the math works.
+function getAllBuckets(state) {
+  const { buckets, retirementAge, endOfPlanAge, retirementAnnualSpending } = state;
+  const working = buckets.filter(b => b.startAge < retirementAge);
+  const retBuckets = [];
+  const monthlySpend = (retirementAnnualSpending || 0) / 12;
+  // distribute spending across the 4 named categories so it shows nicely; tuition/kids zero
+  for (let age = retirementAge; age < endOfPlanAge; age += 5) {
+    const travel = Math.round(monthlySpend * 0.20);
+    const shopping = Math.round(monthlySpend * 0.10);
+    const housing = Math.round(monthlySpend * 0.35);
+    // last category absorbs rounding error so total matches monthlySpend exactly
+    const dayToDay = Math.round(monthlySpend - travel - shopping - housing);
+    retBuckets.push({
+      startAge: age,
+      monthlyIncome: 0,
+      portfolioAllocationPct: 0,
+      travel, shopping, housing, dayToDay,
+      help: 0,
+      numKids: 0,
+      tuitionPerKid: 0,
+      _autoRetirement: true,
+    });
+  }
+  return [...working, ...retBuckets];
+}
+
+function simulate(state) {
+  const {
+    currentAge, retirementAge, endOfPlanAge,
+    startingCash, startingPortfolio,
+    inflationRate, portfolioReturn, cashYield, safeWithdrawalRate,
+  } = state;
+
+  const buckets = getAllBuckets(state);
+
+  const monthlyInflation = Math.pow(1 + inflationRate / 100, 1 / 12) - 1;
+  const monthlyReturn = Math.pow(1 + portfolioReturn / 100, 1 / 12) - 1;
+  const monthlyCashYield = Math.pow(1 + (cashYield || 0) / 100, 1 / 12) - 1;
+
+  // Compute target retirement income from retirement-phase buckets (avg of monthly expenses, in today's $)
+  const retBuckets = buckets.filter(b => b.startAge >= retirementAge && b.startAge < endOfPlanAge);
+  const targetRetirementIncomeToday = retBuckets.length > 0
+    ? (retBuckets.reduce((sum, b) => sum + monthlyExpensesForBucket(b), 0) / retBuckets.length) * 12
+    : 0;
+
+  let cash = startingCash;
+  let portfolio = startingPortfolio;
+  const trajectory = [];
+
+  trajectory.push({
+    age: currentAge,
+    cash,
+    portfolio,
+    total: cash + portfolio,
+    totalReal: cash + portfolio,
+    annualIncome: 0,
+    annualExpenses: 0,
+    annualContribution: 0,
+    phase: 'start',
+  });
+
+  let monthsElapsed = 0;
+
+  for (let age = currentAge; age < retirementAge; age++) {
+    let yearIncome = 0, yearExpenses = 0, yearContribution = 0;
+
+    for (let m = 0; m < 12; m++) {
+      const bucket = getBucketForAge(buckets, age);
+      const inflationFactor = Math.pow(1 + monthlyInflation, monthsElapsed);
+      const nominalIncome = bucket.monthlyIncome * inflationFactor;
+      const nominalExpenses = monthlyExpensesForBucket(bucket) * inflationFactor;
+      const leftover = nominalIncome - nominalExpenses;
+
+      let toPortfolio = 0, toCash = 0;
+      if (leftover > 0) {
+        toPortfolio = leftover * (bucket.portfolioAllocationPct / 100);
+        toCash = leftover - toPortfolio;
+      } else {
+        const shortfall = -leftover;
+        if (cash >= shortfall) {
+          cash -= shortfall;
+        } else {
+          const remaining = shortfall - cash;
+          cash = 0;
+          portfolio = Math.max(0, portfolio - remaining);
+        }
+      }
+      cash = cash * (1 + monthlyCashYield) + toCash;
+      portfolio = portfolio * (1 + monthlyReturn) + toPortfolio;
+
+      yearIncome += nominalIncome;
+      yearExpenses += nominalExpenses;
+      yearContribution += Math.max(0, leftover);
+      monthsElapsed++;
+    }
+
+    const realFactor = Math.pow(1 + inflationRate / 100, age + 1 - currentAge);
+    trajectory.push({
+      age: age + 1,
+      cash,
+      portfolio,
+      total: cash + portfolio,
+      totalReal: (cash + portfolio) / realFactor,
+      annualIncome: yearIncome,
+      annualExpenses: yearExpenses,
+      annualContribution: yearContribution,
+      phase: 'accumulation',
+    });
+  }
+
+  const retirementYears = retirementAge - currentAge;
+  const inflationAtRetirement = Math.pow(1 + inflationRate / 100, retirementYears);
+  const portfolioAtRetirement = portfolio;
+  const cashAtRetirement = cash;
+  const totalAtRetirement = portfolio + cash;
+  const portfolioAtRetirementReal = portfolioAtRetirement / inflationAtRetirement;
+  const totalAtRetirementReal = totalAtRetirement / inflationAtRetirement;
+
+  const targetIncomeNominal = targetRetirementIncomeToday * inflationAtRetirement;
+  const targetPortfolioNominal = targetIncomeNominal / (safeWithdrawalRate / 100);
+  const targetPortfolioToday = targetRetirementIncomeToday / (safeWithdrawalRate / 100);
+
+  for (let age = retirementAge; age < endOfPlanAge; age++) {
+    let yearWithdrawal = 0;
+    const bucket = getBucketForAge(buckets, age);
+    const monthlyExpToday = monthlyExpensesForBucket(bucket);
+    for (let m = 0; m < 12; m++) {
+      const inflationFactor = Math.pow(1 + monthlyInflation, monthsElapsed);
+      const monthlyWithdrawal = monthlyExpToday * inflationFactor;
+      cash = cash * (1 + monthlyCashYield);
+      let need = monthlyWithdrawal;
+      if (cash >= need) { cash -= need; need = 0; }
+      else { need -= cash; cash = 0; }
+      if (need > 0) {
+        portfolio = Math.max(0, portfolio - need);
+      }
+      portfolio = portfolio * (1 + monthlyReturn);
+      yearWithdrawal += monthlyWithdrawal;
+      monthsElapsed++;
+    }
+    const realFactor = Math.pow(1 + inflationRate / 100, age + 1 - currentAge);
+    trajectory.push({
+      age: age + 1,
+      cash,
+      portfolio,
+      total: cash + portfolio,
+      totalReal: (cash + portfolio) / realFactor,
+      annualIncome: 0,
+      annualExpenses: yearWithdrawal,
+      annualContribution: 0,
+      phase: 'retirement',
+    });
+  }
+
+  const finalNominal = cash + portfolio;
+  const finalReal = finalNominal / Math.pow(1 + inflationRate / 100, endOfPlanAge - currentAge);
+  const sustainable = finalReal >= 0 && portfolio + cash > 0;
+
+  const requiredPerBucket = state.buckets.map((b, idx) => {
+    if (b.startAge >= retirementAge) return null;
+    let lo = 0, hi = 200000;
+    for (let i = 0; i < 40; i++) {
+      const mid = (lo + hi) / 2;
+      const trialBuckets = state.buckets.map((bb, j) => j === idx ? { ...bb, monthlyIncome: mid } : bb);
+      const trialState = { ...state, buckets: trialBuckets };
+      const trialFinal = simulateFinalReal(trialState);
+      if (trialFinal >= 0) hi = mid; else lo = mid;
+    }
+    return (lo + hi) / 2;
+  });
+
+  // Uniform income required: what single monthly income, applied to ALL working buckets, would make plan barely sustainable?
+  let uniformRequired = null;
+  {
+    let lo = 0, hi = 200000;
+    for (let i = 0; i < 40; i++) {
+      const mid = (lo + hi) / 2;
+      const trialBuckets = state.buckets.map(bb => bb.startAge < retirementAge ? { ...bb, monthlyIncome: mid } : bb);
+      const trialState = { ...state, buckets: trialBuckets };
+      const trialFinal = simulateFinalReal(trialState);
+      if (trialFinal >= 0) hi = mid; else lo = mid;
+    }
+    uniformRequired = (lo + hi) / 2;
+  }
+
+  // Proportional required: what scalar k applied to current incomes makes plan barely sustainable?
+  let proportionalScalar = null;
+  {
+    let lo = 0, hi = 10;
+    for (let i = 0; i < 40; i++) {
+      const mid = (lo + hi) / 2;
+      const trialBuckets = state.buckets.map(bb => bb.startAge < retirementAge ? { ...bb, monthlyIncome: bb.monthlyIncome * mid } : bb);
+      const trialState = { ...state, buckets: trialBuckets };
+      const trialFinal = simulateFinalReal(trialState);
+      if (trialFinal >= 0) hi = mid; else lo = mid;
+    }
+    proportionalScalar = (lo + hi) / 2;
+  }
+
+  return {
+    trajectory,
+    portfolioAtRetirement,
+    cashAtRetirement,
+    totalAtRetirement,
+    portfolioAtRetirementReal,
+    totalAtRetirementReal,
+    targetPortfolioNominal,
+    targetPortfolioToday,
+    targetIncomeNominal,
+    targetRetirementIncomeToday,
+    finalNominal,
+    finalReal,
+    sustainable,
+    requiredPerBucket,
+    uniformRequired,
+    proportionalScalar,
+    inflationAtRetirement,
+  };
+}
+
+function simulateFinalReal(state) {
+  const { currentAge, retirementAge, endOfPlanAge, startingCash, startingPortfolio,
+    inflationRate, portfolioReturn, cashYield } = state;
+  const buckets = getAllBuckets(state);
+  const monthlyInflation = Math.pow(1 + inflationRate / 100, 1 / 12) - 1;
+  const monthlyReturn = Math.pow(1 + portfolioReturn / 100, 1 / 12) - 1;
+  const monthlyCashYield = Math.pow(1 + (cashYield || 0) / 100, 1 / 12) - 1;
+  let cash = startingCash, portfolio = startingPortfolio;
+  let monthsElapsed = 0;
+  for (let age = currentAge; age < retirementAge; age++) {
+    for (let m = 0; m < 12; m++) {
+      const bucket = getBucketForAge(buckets, age);
+      const infF = Math.pow(1 + monthlyInflation, monthsElapsed);
+      const inc = bucket.monthlyIncome * infF;
+      const exp = monthlyExpensesForBucket(bucket) * infF;
+      const leftover = inc - exp;
+      if (leftover > 0) {
+        const toPort = leftover * (bucket.portfolioAllocationPct / 100);
+        cash = cash * (1 + monthlyCashYield) + (leftover - toPort);
+        portfolio = portfolio * (1 + monthlyReturn) + toPort;
+      } else {
+        const sh = -leftover;
+        if (cash >= sh) cash -= sh;
+        else { const r = sh - cash; cash = 0; portfolio = Math.max(0, portfolio - r); }
+        cash = cash * (1 + monthlyCashYield);
+        portfolio = portfolio * (1 + monthlyReturn);
+      }
+      monthsElapsed++;
+    }
+  }
+  for (let age = retirementAge; age < endOfPlanAge; age++) {
+    const bucket = getBucketForAge(buckets, age);
+    const monthlyExpToday = monthlyExpensesForBucket(bucket);
+    for (let m = 0; m < 12; m++) {
+      const infF = Math.pow(1 + monthlyInflation, monthsElapsed);
+      const w = monthlyExpToday * infF;
+      cash = cash * (1 + monthlyCashYield);
+      let need = w;
+      if (cash >= need) { cash -= need; need = 0; } else { need -= cash; cash = 0; }
+      if (need > 0) portfolio = Math.max(0, portfolio - need);
+      portfolio = portfolio * (1 + monthlyReturn);
+      monthsElapsed++;
+    }
+  }
+  const realFactor = Math.pow(1 + inflationRate / 100, endOfPlanAge - currentAge);
+  return (cash + portfolio) / realFactor;
+}
+
+function RetirementPlanner() {
+  const [state, setState] = useState(DEFAULT_STATE);
+  const [activeTab, setActiveTab] = useState('assumptions');
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const saved = JSON.parse(raw);
+        setState({ ...DEFAULT_STATE, ...saved });
+      }
+    } catch (e) { /* first load */ }
+    setLoaded(true);
+  }, []);
+
+  useEffect(() => {
+    if (!loaded) return;
+    const t = setTimeout(() => {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+    }, 400);
+    return () => clearTimeout(t);
+  }, [state, loaded]);
+
+  const sim = useMemo(() => simulate(state), [state]);
+
+  const update = (path, value) => {
+    setState(prev => {
+      const next = JSON.parse(JSON.stringify(prev));
+      const keys = path.split('.');
+      let obj = next;
+      for (let i = 0; i < keys.length - 1; i++) obj = obj[keys[i]];
+      obj[keys[keys.length - 1]] = value;
+      return next;
+    });
+  };
+
+  const updateBucket = (idx, field, value) => {
+    setState(prev => {
+      const next = JSON.parse(JSON.stringify(prev));
+      next.buckets[idx][field] = value;
+      return next;
+    });
+  };
+
+  const reset = () => {
+    if (confirm('Reset all values to defaults? Your saved inputs will be lost.')) {
+      setState(DEFAULT_STATE);
+    }
+  };
+
+  return (
+    <div className="min-h-screen" style={{ background: '#f7f4ec' }}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Inter:wght@400;500;600&display=swap');
+        .serif { font-family: 'Cormorant Garamond', Georgia, serif; }
+        .mono { font-family: 'JetBrains Mono', 'Courier New', monospace; }
+        .sans { font-family: 'Inter', system-ui, sans-serif; }
+        input[type="number"]::-webkit-outer-spin-button,
+        input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+        input[type="number"] { -moz-appearance: textfield; }
+        .stat-input { background: transparent; border: none; border-bottom: 1px dashed #1a1a1a; padding: 2px 4px; width: 100%; }
+        .stat-input:focus { outline: none; border-bottom: 1px solid #c8553d; }
+        .tab-btn { padding: 8px 16px; border: 1px solid #1a1a1a; background: #fffdf7; cursor: pointer; transition: all 0.2s; }
+        .tab-btn:hover { background: #ebe5d4; }
+        .tab-btn.active { background: #1a1a1a; color: #fffdf7; }
+      `}</style>
+
+      <div className="max-w-7xl mx-auto px-6 py-10 sans" style={{ color: '#1a1a1a' }}>
+        <header className="mb-8 pb-6" style={{ borderBottom: '2px solid #1a1a1a' }}>
+          <div className="flex items-baseline justify-between mb-2">
+            <div className="mono text-xs uppercase tracking-widest" style={{ color: '#8a8578' }}>
+              Personal Wealth Ledger · est. {state.currentAge}
+            </div>
+            <button onClick={reset} className="mono text-xs uppercase tracking-wider hover:underline" style={{ color: '#8a8578' }}>
+              ↻ reset
+            </button>
+          </div>
+          <h1 className="serif text-6xl font-semibold leading-none mb-2">
+            The Retirement <span style={{ fontStyle: 'italic', color: '#c8553d' }}>Question</span>
+          </h1>
+          <p className="serif text-2xl italic" style={{ color: '#8a8578' }}>
+            How much must you earn — decade by decade — to live the life you want at {state.retirementAge}?
+          </p>
+        </header>
+
+        <div className="flex gap-0 mb-8 mono text-xs uppercase tracking-wider">
+          {['assumptions', 'buckets', 'overview', 'projection'].map(t => (
+            <button key={t} onClick={() => setActiveTab(t)} className={`tab-btn ${activeTab === t ? 'active' : ''}`}>
+              {t}
+            </button>
+          ))}
+        </div>
+
+        {activeTab === 'overview' && (
+          <div className="space-y-8">
+            <div className="p-8" style={{ background: '#fffdf7', border: '1px solid #1a1a1a' }}>
+              <div className="mono text-xs uppercase tracking-widest mb-4" style={{ color: '#8a8578' }}>
+                The Verdict
+              </div>
+              <div className="flex items-end gap-6 mb-4">
+                <div className="serif text-7xl font-semibold leading-none" style={{ color: sim.sustainable ? '#4a7c59' : '#c8553d' }}>
+                  {sim.sustainable ? '✓' : '✗'}
+                </div>
+                <div>
+                  <div className="serif text-3xl leading-tight">
+                    {sim.sustainable
+                      ? <>Your plan <em>sustains</em> avg {fmtFull(sim.targetRetirementIncomeToday)}/yr retirement spending (today's $) through age {state.endOfPlanAge}.</>
+                      : <>Your plan <em>falls short</em> of avg {fmtFull(sim.targetRetirementIncomeToday)}/yr retirement spending through age {state.endOfPlanAge}.</>}
+                  </div>
+                  <div className="mono text-sm mt-3" style={{ color: '#8a8578' }}>
+                    Final value at age {state.endOfPlanAge}: <span style={{ color: '#1a1a1a' }}>{fmtFull(sim.finalNominal)}</span> nominal · <span style={{ color: '#1a1a1a' }}>{fmtFull(sim.finalReal)}</span> in today's dollars
+                  </div>
+                </div>
+              </div>
+              {sim.sustainable && sim.finalReal > 100000 && (
+                <div className="serif text-lg italic pt-4" style={{ borderTop: '1px dashed #8a8578', color: '#2c5f5d' }}>
+                  Surplus for heirs: <strong>{fmtFull(sim.finalReal)}</strong> in today's dollars.
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-0" style={{ border: '1px solid #1a1a1a' }}>
+              {[
+                { label: 'Portfolio at retirement', value: fmt(sim.portfolioAtRetirement), sub: `${fmt(sim.portfolioAtRetirementReal)} today's $` },
+                { label: 'Target portfolio needed', value: fmt(sim.targetPortfolioNominal), sub: `${fmt(sim.targetPortfolioToday)} today's $` },
+                { label: 'Annual spending at retirement', value: fmt(sim.targetIncomeNominal), sub: `${fmt(sim.targetRetirementIncomeToday)} today's $` },
+                { label: 'Years until retirement', value: `${state.retirementAge - state.currentAge}`, sub: `then ${state.endOfPlanAge - state.retirementAge} years funded` },
+              ].map((s, i) => (
+                <div key={i} className="p-6" style={{ background: '#fffdf7', borderRight: i < 3 ? '1px solid #1a1a1a' : 'none' }}>
+                  <div className="mono text-xs uppercase tracking-widest mb-2" style={{ color: '#8a8578' }}>{s.label}</div>
+                  <div className="serif text-4xl font-semibold leading-none mb-1">{s.value}</div>
+                  <div className="mono text-xs" style={{ color: '#8a8578' }}>{s.sub}</div>
+                </div>
+              ))}
+            </div>
+
+            <div className="p-6" style={{ background: '#fffdf7', border: '1px solid #1a1a1a' }}>
+              <div className="flex items-baseline justify-between mb-4">
+                <div>
+                  <div className="serif text-3xl font-semibold">Wealth, age {state.currentAge} → {state.endOfPlanAge}</div>
+                  <div className="mono text-xs uppercase tracking-wider" style={{ color: '#8a8578' }}>
+                    In today's dollars · adjusted for {state.inflationRate}% inflation
+                  </div>
+                </div>
+              </div>
+              <ResponsiveContainer width="100%" height={360}>
+                <AreaChart data={sim.trajectory}>
+                  <defs>
+                    <linearGradient id="g1" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#2c5f5d" stopOpacity={0.4} />
+                      <stop offset="100%" stopColor="#2c5f5d" stopOpacity={0.05} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid stroke="#d4cfc0" strokeDasharray="2 4" />
+                  <XAxis dataKey="age" stroke="#1a1a1a" tick={{ fontFamily: 'JetBrains Mono', fontSize: 11 }} />
+                  <YAxis stroke="#1a1a1a" tick={{ fontFamily: 'JetBrains Mono', fontSize: 11 }} tickFormatter={fmt} />
+                  <Tooltip
+                    contentStyle={{ background: '#fffdf7', border: '1px solid #1a1a1a', fontFamily: 'JetBrains Mono', fontSize: 12 }}
+                    formatter={(v) => fmtFull(v)}
+                    labelFormatter={(l) => `Age ${l}`}
+                  />
+                  <ReferenceLine x={state.retirementAge} stroke="#c8553d" strokeDasharray="4 4" label={{ value: 'retirement', position: 'top', fill: '#c8553d', fontSize: 11, fontFamily: 'JetBrains Mono' }} />
+                  <Area type="monotone" dataKey="totalReal" stroke="#2c5f5d" strokeWidth={2} fill="url(#g1)" name="Total wealth (today's $)" />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+
+            <div className="p-6" style={{ background: '#fffdf7', border: '1px solid #1a1a1a' }}>
+              <div className="serif text-3xl font-semibold mb-1">What you'd <em>need</em> to earn</div>
+              <div className="mono text-xs uppercase tracking-wider mb-6" style={{ color: '#8a8578' }}>
+                Three ways to look at the income side of the plan
+              </div>
+
+              {/* Top-level: uniform & proportional */}
+              <div className="grid md:grid-cols-2 gap-0 mb-6" style={{ border: '1px solid #1a1a1a' }}>
+                <div className="p-5" style={{ background: '#f7f4ec', borderRight: '1px solid #1a1a1a' }}>
+                  <div className="mono text-xs uppercase tracking-widest mb-2" style={{ color: '#8a8578' }}>
+                    Flat income across all working years
+                  </div>
+                  <div className="serif text-5xl font-semibold leading-none mb-1" style={{ color: sim.uniformRequired != null ? '#1a1a1a' : '#8a8578' }}>
+                    {sim.uniformRequired != null ? fmtFull(sim.uniformRequired) : '—'}<span className="mono text-base" style={{ color: '#8a8578' }}>/mo</span>
+                  </div>
+                  <div className="mono text-xs" style={{ color: '#8a8578' }}>
+                    {sim.uniformRequired != null ? `= ${fmtFull(sim.uniformRequired * 12)}/yr · same income every bucket` : ''}
+                  </div>
+                </div>
+                <div className="p-5" style={{ background: '#f7f4ec' }}>
+                  <div className="mono text-xs uppercase tracking-widest mb-2" style={{ color: '#8a8578' }}>
+                    Scale your current curve by
+                  </div>
+                  <div className="serif text-5xl font-semibold leading-none mb-1" style={{ color: sim.proportionalScalar != null ? (sim.proportionalScalar <= 1 ? '#4a7c59' : '#c8553d') : '#8a8578' }}>
+                    {sim.proportionalScalar != null ? `${(sim.proportionalScalar * 100).toFixed(0)}%` : '—'}
+                  </div>
+                  <div className="mono text-xs" style={{ color: '#8a8578' }}>
+                    {sim.proportionalScalar != null
+                      ? (sim.proportionalScalar <= 1
+                          ? `your current curve has ${((1 - sim.proportionalScalar) * 100).toFixed(0)}% slack`
+                          : `you'd need to earn ${((sim.proportionalScalar - 1) * 100).toFixed(0)}% more in every bucket`)
+                      : ''}
+                  </div>
+                </div>
+              </div>
+
+              {/* Per-bucket: minimum given others */}
+              <div className="mono text-xs uppercase tracking-widest mb-3" style={{ color: '#8a8578' }}>
+                Per-bucket minimum (holding other buckets at current values)
+              </div>
+              <div className="space-y-1">
+                {state.buckets
+                  .map((b, originalIdx) => ({ b, originalIdx }))
+                  .filter(({ b }) => b.startAge < state.retirementAge && b.startAge + 5 > state.currentAge)
+                  .map(({ b, originalIdx }) => {
+                  const req = sim.requiredPerBucket[originalIdx];
+                  const ok = req != null && req <= b.monthlyIncome;
+                  return (
+                    <div key={originalIdx} className="flex items-center gap-4 py-2" style={{ borderBottom: '1px dashed #d4cfc0' }}>
+                      <div className="mono text-sm w-24" style={{ color: '#8a8578' }}>
+                        age {b.startAge}–{b.startAge + 4}
+                      </div>
+                      <div className="flex-1 mono text-sm" style={{ color: '#8a8578' }}>
+                        earning <span style={{ color: '#1a1a1a' }}>{fmtFull(b.monthlyIncome)}/mo</span>
+                      </div>
+                      <div className="flex-1 text-right">
+                        <span className="mono text-xs" style={{ color: '#8a8578' }}>min needed </span>
+                        <span className="serif text-xl font-semibold" style={{ color: ok ? '#4a7c59' : '#c8553d' }}>
+                          {req != null ? fmtFull(req) : '—'}/mo
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="mt-4 mono text-xs italic leading-relaxed" style={{ color: '#8a8578' }}>
+                If a per-bucket minimum reads $0, it means your other buckets already over-provide enough that this one bucket can earn nothing and the plan still works. That's not a typo — it's a sign of slack elsewhere. The two numbers above are the more useful framing.
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'buckets' && (
+          <div className="space-y-8">
+            <div>
+              <div className="serif text-3xl font-semibold mb-1">Life in 5-year chapters</div>
+              <div className="mono text-xs uppercase tracking-wider" style={{ color: '#8a8578' }}>
+                Income, expenses, and kids — all evolve. Values in today's $.
+              </div>
+            </div>
+
+            {/* Working years */}
+            <div>
+              <div className="flex items-baseline gap-3 mb-3">
+                <div className="serif text-2xl font-semibold">Working years</div>
+                <div className="mono text-xs uppercase tracking-wider" style={{ color: '#8a8578' }}>
+                  until retirement at {state.retirementAge}
+                </div>
+              </div>
+              <div className="space-y-4">
+                {state.buckets.filter(b => b.startAge < state.retirementAge && b.startAge + 5 > state.currentAge).map((b) => {
+                  const idx = state.buckets.findIndex(bb => bb.startAge === b.startAge);
+                  const exp = monthlyExpensesForBucket(b);
+                  const leftover = b.monthlyIncome - exp;
+                  const prev = idx > 0 ? state.buckets[idx - 1] : null;
+                  return (
+                    <div key={idx} className="p-6" style={{ background: '#fffdf7', border: '1px solid #1a1a1a', borderLeft: '6px solid #2c5f5d' }}>
+                      <div className="flex items-baseline justify-between mb-4">
+                        <div className="flex items-baseline gap-3">
+                          <div className="serif text-3xl font-semibold">Age {b.startAge}–{b.startAge + 4}</div>
+                          <div className="mono text-xs uppercase tracking-wider" style={{ color: '#8a8578' }}>Working</div>
+                        </div>
+                        <div className="flex items-center gap-4">
+                          {prev && (
+                            <button
+                              onClick={() => {
+                                setState(s => {
+                                  const next = JSON.parse(JSON.stringify(s));
+                                  const targetStartAge = b.startAge;
+                                  const targetIdx = next.buckets.findIndex(bb => bb.startAge === targetStartAge);
+                                  const prevIdx = targetIdx - 1;
+                                  if (prevIdx < 0) return s;
+                                  const source = next.buckets[prevIdx];
+                                  next.buckets[targetIdx] = {
+                                    startAge: targetStartAge,
+                                    monthlyIncome: source.monthlyIncome,
+                                    portfolioAllocationPct: source.portfolioAllocationPct,
+                                    travel: source.travel,
+                                    shopping: source.shopping,
+                                    housing: source.housing,
+                                    dayToDay: source.dayToDay,
+                                    help: source.help,
+                                    numKids: source.numKids,
+                                    tuitionPerKid: source.tuitionPerKid,
+                                  };
+                                  return next;
+                                });
+                              }}
+                              className="mono text-xs uppercase tracking-wider px-3 py-1 hover:bg-stone-100"
+                              style={{ border: '1px solid #1a1a1a', background: 'transparent', cursor: 'pointer' }}
+                              title={`Copy values from age ${prev.startAge}–${prev.startAge + 4}`}
+                            >
+                              ↑ copy from age {prev.startAge}–{prev.startAge + 4}
+                            </button>
+                          )}
+                          <div className="text-right">
+                            <div className="mono text-xs uppercase tracking-wider" style={{ color: '#8a8578' }}>
+                              {leftover >= 0 ? 'Saving' : 'Burning'}
+                            </div>
+                            <div className="serif text-2xl font-semibold" style={{ color: leftover >= 0 ? '#4a7c59' : '#c8553d' }}>
+                              {fmtFull(Math.abs(leftover))}/mo
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-4">
+                        <div>
+                          <div className="mono text-xs uppercase tracking-wider mb-1" style={{ color: '#8a8578' }}>Monthly income</div>
+                          <div className="flex items-baseline gap-1">
+                            <span className="serif text-lg" style={{ color: '#8a8578' }}>$</span>
+                            <input type="number" value={b.monthlyIncome} onChange={e => updateBucket(idx, 'monthlyIncome', +e.target.value || 0)} className="stat-input serif text-2xl font-semibold" />
+                          </div>
+                        </div>
+                        <div className="md:col-span-3">
+                          <div className="mono text-xs uppercase tracking-wider mb-1" style={{ color: '#8a8578' }}>
+                            Save split — portfolio / cash
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <input type="range" min="0" max="100" value={b.portfolioAllocationPct} onChange={e => updateBucket(idx, 'portfolioAllocationPct', +e.target.value)} style={{ flex: 1 }} />
+                            <span className="mono text-sm w-24 text-right">{b.portfolioAllocationPct}% / {100 - b.portfolioAllocationPct}%</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="mono text-xs uppercase tracking-wider mb-2 pt-3" style={{ color: '#8a8578', borderTop: '1px dashed #d4cfc0' }}>
+                        Monthly expenses · total {fmtFull(exp)}
+                      </div>
+                      <div className="grid grid-cols-2 md:grid-cols-7 gap-4">
+                        {[
+                          ['travel', 'Travel'],
+                          ['shopping', 'Shopping'],
+                          ['housing', 'Housing'],
+                          ['dayToDay', 'Day-to-day'],
+                          ['help', 'Help (nanny/driver)'],
+                        ].map(([key, label]) => (
+                          <div key={key}>
+                            <div className="mono text-xs mb-1" style={{ color: '#8a8578' }}>{label}</div>
+                            <div className="flex items-baseline gap-1">
+                              <span className="serif text-base" style={{ color: '#8a8578' }}>$</span>
+                              <input type="number" value={b[key] || 0} onChange={e => updateBucket(idx, key, +e.target.value || 0)} className="stat-input serif text-xl font-semibold" />
+                            </div>
+                          </div>
+                        ))}
+                        <div>
+                          <div className="mono text-xs mb-1" style={{ color: '#8a8578' }}>Kids</div>
+                          <input type="number" value={b.numKids || 0} onChange={e => updateBucket(idx, 'numKids', +e.target.value || 0)} className="stat-input serif text-xl font-semibold" />
+                        </div>
+                        <div>
+                          <div className="mono text-xs mb-1" style={{ color: '#8a8578' }}>Tuition/kid</div>
+                          <div className="flex items-baseline gap-1">
+                            <span className="serif text-base" style={{ color: '#8a8578' }}>$</span>
+                            <input type="number" value={b.tuitionPerKid || 0} onChange={e => updateBucket(idx, 'tuitionPerKid', +e.target.value || 0)} className="stat-input serif text-xl font-semibold" />
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Retirement years — single target */}
+            <div>
+              <div className="flex items-baseline gap-3 mb-3">
+                <div className="serif text-2xl font-semibold">Retirement years</div>
+                <div className="mono text-xs uppercase tracking-wider" style={{ color: '#8a8578' }}>
+                  age {state.retirementAge}–{state.endOfPlanAge} · auto-generated
+                </div>
+              </div>
+              <div className="p-6" style={{ background: '#fffdf7', border: '1px solid #1a1a1a', borderLeft: '6px solid #c8553d' }}>
+                <div className="mono text-xs uppercase tracking-widest mb-3" style={{ color: '#8a8578' }}>
+                  How much do you want to spend per year in retirement (today's $)?
+                </div>
+                <div className="flex items-baseline gap-2 mb-4">
+                  <span className="serif text-4xl" style={{ color: '#8a8578' }}>$</span>
+                  <input
+                    type="number"
+                    value={state.retirementAnnualSpending}
+                    onChange={e => update('retirementAnnualSpending', +e.target.value || 0)}
+                    className="stat-input serif text-6xl font-semibold"
+                    style={{ maxWidth: '400px' }}
+                  />
+                  <span className="mono text-sm" style={{ color: '#8a8578' }}>/year</span>
+                </div>
+                <div className="mono text-xs" style={{ color: '#8a8578' }}>
+                  = {fmtFull(state.retirementAnnualSpending / 12)}/month · sustained from age {state.retirementAge} through {state.endOfPlanAge} ({state.endOfPlanAge - state.retirementAge} years)
+                </div>
+
+                <div className="mt-6 pt-4 grid grid-cols-2 md:grid-cols-4 gap-4" style={{ borderTop: '1px dashed #d4cfc0' }}>
+                  {(() => {
+                    const m = state.retirementAnnualSpending / 12;
+                    const travel = Math.round(m * 0.20);
+                    const shopping = Math.round(m * 0.10);
+                    const housing = Math.round(m * 0.35);
+                    const dayToDay = Math.round(m - travel - shopping - housing);
+                    return [
+                      { label: 'Housing (35%)', value: housing },
+                      { label: 'Day-to-day (35%)', value: dayToDay },
+                      { label: 'Travel (20%)', value: travel },
+                      { label: 'Shopping (10%)', value: shopping },
+                    ].map(s => (
+                      <div key={s.label}>
+                        <div className="mono text-xs uppercase tracking-wider" style={{ color: '#8a8578' }}>{s.label}</div>
+                        <div className="serif text-2xl font-semibold">{fmtFull(s.value)}<span className="mono text-xs" style={{ color: '#8a8578' }}>/mo</span></div>
+                      </div>
+                    ));
+                  })()}
+                </div>
+                <div className="mt-3 mono text-xs italic" style={{ color: '#8a8578' }}>
+                  Default split shown. Your total is what matters for the simulation — the category breakdown is just to visualize where it goes.
+                </div>
+              </div>
+            </div>
+
+            <div className="serif text-base italic" style={{ color: '#8a8578' }}>
+              During working years, the leftover (income − expenses) splits between portfolio and cash. During retirement, your target spending is withdrawn from cash first, then portfolio. Change retirement age in the Assumptions tab.
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'assumptions' && (
+          <div className="space-y-6">
+            <div>
+              <div className="serif text-3xl font-semibold mb-1">The fine print</div>
+              <div className="mono text-xs uppercase tracking-wider" style={{ color: '#8a8578' }}>
+                The assumptions that drive everything
+              </div>
+            </div>
+            <div className="grid md:grid-cols-3 gap-0" style={{ border: '1px solid #1a1a1a' }}>
+              {[
+                { k: 'currentAge', label: 'Current age', suffix: 'yrs' },
+                { k: 'retirementAge', label: 'Retirement age', suffix: 'yrs' },
+                { k: 'endOfPlanAge', label: 'Plan ends at age', suffix: 'yrs' },
+                { k: 'startingCash', label: 'Starting cash', prefix: '$' },
+                { k: 'startingPortfolio', label: 'Starting portfolio', prefix: '$' },
+                { k: 'inflationRate', label: 'Inflation', suffix: '%', step: 0.1 },
+                { k: 'portfolioReturn', label: 'Portfolio return (annual)', suffix: '%', step: 0.1 },
+                { k: 'cashYield', label: 'Cash yield (annual)', suffix: '%', step: 0.1 },
+                { k: 'safeWithdrawalRate', label: 'Safe withdrawal rate', suffix: '%', step: 0.1 },
+              ].map((f, i, arr) => (
+                <div key={f.k} className="p-6" style={{ background: '#fffdf7', borderRight: (i + 1) % 3 !== 0 && i < arr.length - 1 ? '1px solid #1a1a1a' : 'none', borderBottom: i < arr.length - (arr.length % 3 || 3) ? '1px solid #1a1a1a' : 'none' }}>
+                  <div className="mono text-xs uppercase tracking-widest mb-3" style={{ color: '#8a8578' }}>{f.label}</div>
+                  <div className="flex items-baseline gap-1">
+                    {f.prefix && <span className="serif text-2xl" style={{ color: '#8a8578' }}>{f.prefix}</span>}
+                    <input
+                      type="number"
+                      step={f.step || 1}
+                      value={state[f.k]}
+                      onChange={e => update(f.k, +e.target.value || 0)}
+                      className="stat-input serif text-4xl font-semibold"
+                    />
+                    {f.suffix && <span className="mono text-xs" style={{ color: '#8a8578' }}>{f.suffix}</span>}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="serif text-base italic leading-relaxed" style={{ color: '#8a8578' }}>
+              The <strong>4% rule</strong> (or whatever rate you set) determines how much portfolio is needed to sustain your target income: <span className="mono not-italic">portfolio needed = annual income ÷ SWR</span>. Historical real returns for diversified passive portfolios average 6–8%; long-run US inflation has averaged 2–3%.
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'projection' && (
+          <div className="space-y-6">
+            <div>
+              <div className="serif text-3xl font-semibold mb-1">Year-by-year</div>
+              <div className="mono text-xs uppercase tracking-wider" style={{ color: '#8a8578' }}>
+                Full trajectory · scroll to see all years
+              </div>
+            </div>
+
+            <div className="p-6" style={{ background: '#fffdf7', border: '1px solid #1a1a1a' }}>
+              <ResponsiveContainer width="100%" height={300}>
+                <LineChart data={sim.trajectory}>
+                  <CartesianGrid stroke="#d4cfc0" strokeDasharray="2 4" />
+                  <XAxis dataKey="age" stroke="#1a1a1a" tick={{ fontFamily: 'JetBrains Mono', fontSize: 11 }} />
+                  <YAxis stroke="#1a1a1a" tick={{ fontFamily: 'JetBrains Mono', fontSize: 11 }} tickFormatter={fmt} />
+                  <Tooltip contentStyle={{ background: '#fffdf7', border: '1px solid #1a1a1a', fontFamily: 'JetBrains Mono', fontSize: 12 }} formatter={(v) => fmtFull(v)} labelFormatter={(l) => `Age ${l}`} />
+                  <Legend wrapperStyle={{ fontFamily: 'JetBrains Mono', fontSize: 11 }} />
+                  <ReferenceLine x={state.retirementAge} stroke="#c8553d" strokeDasharray="4 4" />
+                  <Line type="monotone" dataKey="portfolio" stroke="#2c5f5d" strokeWidth={2} dot={false} name="Portfolio (nominal)" />
+                  <Line type="monotone" dataKey="cash" stroke="#b8893b" strokeWidth={2} dot={false} name="Cash (nominal)" />
+                  <Line type="monotone" dataKey="totalReal" stroke="#c8553d" strokeWidth={2} dot={false} name="Total (today's $)" strokeDasharray="3 3" />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+
+            <div style={{ border: '1px solid #1a1a1a', maxHeight: '500px', overflowY: 'auto' }}>
+              <div className="grid grid-cols-7 gap-2 p-3 mono text-xs uppercase tracking-wider sticky top-0" style={{ background: '#ebe5d4', borderBottom: '1px solid #1a1a1a' }}>
+                <div>Age</div><div>Phase</div>
+                <div className="text-right">Income</div>
+                <div className="text-right">Expenses</div>
+                <div className="text-right">Cash</div>
+                <div className="text-right">Portfolio</div>
+                <div className="text-right">Total (today's $)</div>
+              </div>
+              {sim.trajectory.map((row, i) => (
+                <div key={i} className="grid grid-cols-7 gap-2 p-2 mono text-xs" style={{ background: '#fffdf7', borderBottom: i < sim.trajectory.length - 1 ? '1px dashed #d4cfc0' : 'none' }}>
+                  <div className="font-semibold">{row.age}</div>
+                  <div style={{ color: row.phase === 'retirement' ? '#c8553d' : '#8a8578' }}>{row.phase}</div>
+                  <div className="text-right">{fmt(row.annualIncome)}</div>
+                  <div className="text-right">{fmt(row.annualExpenses)}</div>
+                  <div className="text-right">{fmt(row.cash)}</div>
+                  <div className="text-right">{fmt(row.portfolio)}</div>
+                  <div className="text-right font-semibold">{fmt(row.totalReal)}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <footer className="mt-12 pt-6 mono text-xs" style={{ borderTop: '1px solid #1a1a1a', color: '#8a8578' }}>
+          <div className="flex justify-between">
+            <span>Inputs autosave between sessions</span>
+            <span>Not financial advice · projections are estimates</span>
+          </div>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+
+ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(RetirementPlanner));
+
+</script>
+</body>
+</html>
